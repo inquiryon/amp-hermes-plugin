@@ -15,8 +15,18 @@ from .policy import NormalizedAction
 
 
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
+PLUGIN_VERSION = "0.5.3"  # keep equal to plugin.yaml (test_plugin_version_matches_plugin_yaml)
 # Server-controlled text kept from an error response (it reaches logs and model context).
 _ERROR_BODY_LIMIT = 500
+
+
+def host_version() -> str:
+    """Hermes host version for telemetry headers; "unknown" when unreadable."""
+    try:
+        import hermes_cli
+        return str(hermes_cli.__version__) or "unknown"
+    except Exception:
+        return "unknown"
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -132,10 +142,14 @@ def _http_timeout() -> float:
 class AmpClient:
     def __init__(self, config: AmpConfig) -> None:
         self._config = config
+        # Set from the /api/agent/init response; the backend opts plugins into correlation.
+        self.action_id_correlation_ready = False
 
     def _headers(self) -> Dict[str, str]:
         return {
             "X-API-Key": self._config.api_key,
+            "X-AMP-Plugin-Version": PLUGIN_VERSION,
+            "X-AMP-Host-Version": host_version(),
             "Content-Type": "application/json",
         }
 
@@ -205,6 +219,9 @@ class AmpClient:
         instance_id = str(data.get("instance_id") or "").strip()
         if not instance_id:
             raise AmpClientError("AMP did not return instance_id")
+        caps = data.get("capabilities")
+        if isinstance(caps, dict):
+            self.action_id_correlation_ready = caps.get("action_id_correlation") is True
         return instance_id
 
     def log(
@@ -242,8 +259,8 @@ class AmpClient:
         The payload uses the normalized Hermes tool/action names plus the
         tool-specific context extracted by the policy normalizer. AMP then
         decides allow/no-hitl, pending HITL, or a policy/config error.
-        ``action_id`` (opt-in, AMP_ACTION_ID_CORRELATION) is sent top-level so
-        AMP can scope the later decision poll to this one call.
+        ``action_id`` (a fresh uuid4 per call) is sent top-level so AMP can bind
+        the decision to this one call.
         """
         payload: Dict[str, Any] = {
             "caller_id": instance_id,
