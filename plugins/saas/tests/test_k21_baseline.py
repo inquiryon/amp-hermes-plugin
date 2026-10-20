@@ -13,6 +13,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -106,6 +107,7 @@ class BaselineTests(unittest.TestCase):
         plugin._client.request_hitl = Mock(return_value={"status": "no-hitl"})
         self.assertIsNone(_governed(plugin))
 
+    @patch("hermes.uuid.uuid4", new=lambda: SimpleNamespace(hex="c1"))
     def test_flag_on_path_has_no_baseline(self) -> None:
         """(d) action_id correlation ON: unchanged, no baseline poll."""
         plugin = make_plugin(action_id_correlation=True)

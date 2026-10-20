@@ -19,7 +19,7 @@ import uuid
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 
 from . import hitl_poll
-from .amp_client import AmpClient, AmpClientError, best_effort, request_deadline, window_open
+from .amp_client import AmpClient, AmpClientError, best_effort, host_version, request_deadline, window_open
 from .config import AmpConfig, load_config
 from .execution_context import ExecutionContext, ExecutionContextStore, LlmCallRecord
 from .hitl_poll import DecisionLedger, PollOutcome, poll_for_decision, reviewer_note
@@ -1248,11 +1248,12 @@ class AmpGovernancePlugin:
         budget: Optional[WaitBudget] = None,
         action_id: Optional[str] = None,
         call_fingerprint: str = "",
+        correlate: bool = True,
     ) -> Optional[Dict[str, str]]:
         """Ask AMP whether a governed tool call may run. None = allow, else a block dict.
 
-        ``budget`` bounds the whole check (see host_limits); ``action_id`` is sent only
-        when AMP_ACTION_ID_CORRELATION is on; ``call_fingerprint`` lets an identical
+        ``budget`` bounds the whole check (see host_limits); ``action_id`` is always sent on the
+        request but the poll is scoped to it only when ``correlate`` (config or init capability); ``call_fingerprint`` lets an identical
         retry reuse a review that is still pending (A19). Without action_id the check
         runs inside a per-instance review slot with a baseline poll (K2.1).
         """
@@ -1260,14 +1261,15 @@ class AmpGovernancePlugin:
             budget = self._wait_budget(time.time(), include_hook=True)
         # With action_id, AMP scopes the decision to this call: no baseline, but the
         # lock still keeps unscoped LLM/plan polls on this instance from interleaving.
-        with self._review_slot(instance_id, deadline=budget.deadline, baseline=not action_id) as slot:
+        poll_id = action_id if correlate else None
+        with self._review_slot(instance_id, deadline=budget.deadline, baseline=not poll_id) as slot:
             if not slot.acquired:
                 return self._block_message(self._slot_refused_message(slot, action.raw_tool_name))
             if slot.unregistered:
                 return self._block_message(self._slot_unregistered_message(slot, action.raw_tool_name))
             return self._evaluate_governance_in_slot(
-                instance_id, action, budget=budget, action_id=action_id,
-                call_fingerprint=call_fingerprint, slot=slot,
+                instance_id, action, budget=budget, action_id=poll_id,
+                call_fingerprint=call_fingerprint, slot=slot, request_action_id=action_id,
             )
 
     def _evaluate_governance_in_slot(
@@ -1279,6 +1281,7 @@ class AmpGovernancePlugin:
         action_id: Optional[str],
         call_fingerprint: str,
         slot: _ReviewSlot,
+        request_action_id: Optional[str] = None,
     ) -> Optional[Dict[str, str]]:
         self._ensure_ledger_seeded(instance_id)
         reused = self._ledger.take_pending(instance_id, call_fingerprint)
@@ -1317,8 +1320,8 @@ class AmpGovernancePlugin:
             f"Policy check | raw_tool={action.raw_tool_name} | tool={action.tool} | action={action.action} | context={action.context}",
         )
         try:
-            if action_id:
-                response = self._client.request_hitl(instance_id, action, action_id=action_id)
+            if request_action_id or action_id:
+                response = self._client.request_hitl(instance_id, action, action_id=request_action_id or action_id)
             else:
                 response = self._client.request_hitl(instance_id, action)
         except Exception as exc:
@@ -2038,15 +2041,17 @@ class AmpGovernancePlugin:
             return None
         # Return our own decision before Hermes's hook timeout / tool deadline fires (A3).
         budget = self._wait_budget(started_at, include_hook=True)
-        action_id = None
-        if getattr(self._config, "action_id_correlation", False):
-            action_id = str(tool_call_id or "").strip() or uuid.uuid4().hex
+        # R1 H3: always a fresh uuid4 (provider tool_call_ids can be short or reused across turns).
+        action_id = uuid.uuid4().hex
+        correlate = bool(getattr(self._config, "action_id_correlation", False)) or (
+            getattr(self._client, "action_id_correlation_ready", False) is True
+        )
         try:
             with request_deadline(budget.deadline, grace=budget.grace_seconds):
                 instance_id = self._ensure_instance(session_id, model=model, platform=platform)
                 decision = self._evaluate_governance(
                     instance_id, action, budget=budget, action_id=action_id,
-                    call_fingerprint=_call_fingerprint(action, args),
+                    call_fingerprint=_call_fingerprint(action, args), correlate=correlate,
                 )
             if decision and decision.get("action") == "block":
                 self._record_blocked_turn(session_id, str(decision.get("message") or ""))
@@ -2479,6 +2484,38 @@ def _log_short_host_limits(config: AmpConfig) -> None:
         )
 
 
+def _optional(label: str, fn, *args, **kwargs) -> None:
+    """Run one optional registration step; log ERROR instead of raising (M1)."""
+    try:
+        fn(*args, **kwargs)
+    except Exception as exc:
+        logger.error("amp-governance: optional step %r failed and was skipped: %s", label, exc)
+
+
+# Hosts the compat lanes cover (plan 04 section 2): Hermes 0.20.1 through 0.22.x.
+_TESTED_HOST_MIN = (0, 20, 1)
+_TESTED_HOST_MAX_EXCLUSIVE = (0, 23, 0)
+
+
+def _warn_if_untested_host() -> None:
+    """M8: log ERROR once when the host version is outside the tested range. Never blocks.
+
+    "unknown" and "0.0.0" (0.22.x without an install stamp) are not a signal.
+    """
+    version = host_version()
+    try:
+        parts = tuple(int(x) for x in re.match(r"(\d+)\.(\d+)\.(\d+)", version).groups())  # type: ignore[union-attr]
+    except Exception:
+        return
+    if parts == (0, 0, 0):
+        return
+    if not (_TESTED_HOST_MIN <= parts < _TESTED_HOST_MAX_EXCLUSIVE):
+        logger.error(
+            "amp-governance: Hermes %s is outside the tested range 0.20.1-0.22.x; governance is "
+            "attempted but not verified on this host.", version,
+        )
+
+
 def register(ctx) -> None:
     _PLUGIN.attach_context(ctx)
     ctx.register_hook("on_session_start", _PLUGIN.on_session_start)
@@ -2490,45 +2527,60 @@ def register(ctx) -> None:
     ctx.register_hook("pre_api_request", _PLUGIN.pre_api_request)
     ctx.register_hook("post_api_request", _PLUGIN.post_api_request)
     ctx.register_hook("transform_llm_output", _PLUGIN.transform_llm_output)
-    _register_exit_finalizer()
-    _log_short_host_limits(_PLUGIN._config)
+    # M1: Hermes disposes ALL of a plugin's registrations if register() raises, so every
+    # call below the 9 hooks is optional and must never take pre_tool_call down with it.
+    _optional("exit finalizer", _register_exit_finalizer)
+    _optional("host limit check", _log_short_host_limits, _PLUGIN._config)
+    _optional("untested host check", _warn_if_untested_host)
 
-    from .cli import register_cli, amp_command
-    ctx.register_cli_command(
-        name="amp",
-        help="AMP governance setup commands",
-        setup_fn=register_cli,
-        handler_fn=amp_command,
-        description=(
-            "Connect this Hermes agent to AMP in one step: writes AMP_* keys "
-            "to .env and restarts the gateway, printing each step as it "
-            "happens. Run after `hermes plugins install ... --enable`."
-        ),
-    )
+    def _register_cli() -> None:
+        from .cli import register_cli, amp_command
+        ctx.register_cli_command(
+            name="amp",
+            help="AMP governance setup commands",
+            setup_fn=register_cli,
+            handler_fn=amp_command,
+            description=(
+                "Connect this Hermes agent to AMP in one step: writes AMP_* keys "
+                "to .env and restarts the gateway, printing each step as it "
+                "happens. Run after `hermes plugins install ... --enable`."
+            ),
+        )
+
+    _optional("amp CLI command", _register_cli)
 
     # Phase 3B: tools + plugin-bundled skill for the research-agent sample.
     # These are ordinary registered tools dispatched inside the model's own
     # conversational turn — see the comment above _current_session_id() for why.
-    ctx.register_tool(
-        name="amp_evaluate_research_plan",
-        toolset="amp_governance",
-        schema=_EVALUATE_RESEARCH_PLAN_SCHEMA,
-        handler=_tool_amp_evaluate_research_plan,
-        description=_EVALUATE_RESEARCH_PLAN_SCHEMA["description"],
+    _optional(
+        "tool amp_evaluate_research_plan",
+        lambda: ctx.register_tool(
+            name="amp_evaluate_research_plan",
+            toolset="amp_governance",
+            schema=_EVALUATE_RESEARCH_PLAN_SCHEMA,
+            handler=_tool_amp_evaluate_research_plan,
+            description=_EVALUATE_RESEARCH_PLAN_SCHEMA["description"],
+        ),
     )
-    ctx.register_tool(
-        name="amp_load_research_topics",
-        toolset="amp_governance",
-        schema=_LOAD_RESEARCH_TOPICS_SCHEMA,
-        handler=_tool_amp_load_research_topics,
-        description=_LOAD_RESEARCH_TOPICS_SCHEMA["description"],
+    _optional(
+        "tool amp_load_research_topics",
+        lambda: ctx.register_tool(
+            name="amp_load_research_topics",
+            toolset="amp_governance",
+            schema=_LOAD_RESEARCH_TOPICS_SCHEMA,
+            handler=_tool_amp_load_research_topics,
+            description=_LOAD_RESEARCH_TOPICS_SCHEMA["description"],
+        ),
     )
-    ctx.register_tool(
-        name="amp_governance_summary",
-        toolset="amp_governance",
-        schema=_GOVERNANCE_SUMMARY_SCHEMA,
-        handler=_tool_amp_governance_summary,
-        description=_GOVERNANCE_SUMMARY_SCHEMA["description"],
+    _optional(
+        "tool amp_governance_summary",
+        lambda: ctx.register_tool(
+            name="amp_governance_summary",
+            toolset="amp_governance",
+            schema=_GOVERNANCE_SUMMARY_SCHEMA,
+            handler=_tool_amp_governance_summary,
+            description=_GOVERNANCE_SUMMARY_SCHEMA["description"],
+        ),
     )
     try:
         ctx.register_skill(
@@ -2549,7 +2601,8 @@ def register(ctx) -> None:
         and _PLUGIN._config.llm_governance_mode == "enforce"
     ):
         if _LLM_BLOCKED_AVAILABLE:
-            ctx.register_middleware("llm_execution", _PLUGIN.llm_execution_middleware)
+            _optional("llm_execution middleware",
+                      lambda: ctx.register_middleware("llm_execution", _PLUGIN.llm_execution_middleware))
             logger.info(
                 "amp-governance: LLM enforcement enabled (AMP_LLM_GOVERNANCE_MODE=enforce); "
                 "llm_execution middleware registered."

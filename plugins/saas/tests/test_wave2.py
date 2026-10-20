@@ -64,6 +64,7 @@ class LateWorkitemMarkerTests(unittest.TestCase):
             [BASELINE, pending("wi-A")], itertools.repeat(complete("approve", "wi-A"))))
         self.assertEqual(_call(plugin, clock, "rm -rf /important")["action"], "block")
 
+    @patch("hermes.uuid.uuid4", new=lambda: SimpleNamespace(hex="c1"))
     def test_F1c_watchdog_on_action_id_path_sets_marker(self) -> None:
         from test_plan_governance import _valid_plan
 

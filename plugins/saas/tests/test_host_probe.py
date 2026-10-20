@@ -26,7 +26,7 @@ class HostProbeTests(unittest.TestCase):
 
     def test_raising_resolver_with_cap_key_assumes_30s(self):
         with patch.object(host_limits, "_cap_key_present", lambda: True), \
-             patch("hermes_cli.plugins._resolve_hook_callback_timeout", side_effect=RuntimeError):
+             patch("hermes_cli.plugins._resolve_hook_callback_timeout", side_effect=RuntimeError, create=True):
             self.assertEqual(host_limits.hook_timeout_seconds(), 30.0)
 
     def test_unreadable_cap_key_assumes_30s(self):
@@ -38,7 +38,7 @@ class HostProbeTests(unittest.TestCase):
             self.assertIsNone(host_limits.hook_timeout_seconds())
 
     def test_zero_resolver_means_unbounded(self):
-        with patch("hermes_cli.plugins._resolve_hook_callback_timeout", return_value=0):
+        with patch("hermes_cli.plugins._resolve_hook_callback_timeout", return_value=0, create=True):
             self.assertIsNone(host_limits.hook_timeout_seconds())
 
     def test_missing_tool_resolvers_assume_420s_when_cap_key_present(self):

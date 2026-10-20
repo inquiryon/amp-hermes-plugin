@@ -25,14 +25,15 @@ class ActionIdTests(unittest.TestCase):
         self.assertFalse(cfg.action_id_correlation)
         self.assertEqual(cfg.action_id_watchdog_seconds, 60)
 
-    def test_flag_off_sends_no_action_id(self) -> None:
+    def test_flag_off_polls_without_action_id(self) -> None:
         plugin = make_plugin()
         plugin._client.request_hitl = Mock(return_value=pending("wi-1"))
         plugin._client.get_hitl_decision = Mock(return_value=complete("approve", "wi-1"))
         self.assertIsNone(_governed(plugin, tool_call_id="call_abc"))
-        self.assertNotIn("action_id", plugin._client.request_hitl.call_args.kwargs)
+        self.assertIn("action_id", plugin._client.request_hitl.call_args.kwargs)  # 0.5.3: always sent
         self.assertNotIn("action_id", plugin._client.get_hitl_decision.call_args.kwargs)
 
+    @patch("hermes.uuid.uuid4", new=lambda: SimpleNamespace(hex="call_abc"))
     def test_request_and_poll_carry_tool_call_id(self) -> None:
         plugin = make_plugin(action_id_correlation=True)
         plugin._client.request_hitl = Mock(return_value=pending("wi-1", action_id="call_abc"))
@@ -57,6 +58,7 @@ class ActionIdTests(unittest.TestCase):
         self.assertEqual(result["action"], "block")
         self.assertIn("echo", result["message"])
 
+    @patch("hermes.uuid.uuid4", new=lambda: SimpleNamespace(hex="call_abc"))
     def test_missing_workitem_watchdog_blocks_after_60s_not_600s(self) -> None:
         plugin = make_plugin(action_id_correlation=True, hitl_timeout_minutes=10)
         plugin._client.request_hitl = Mock(return_value={"status": "waiting-for-response"})
