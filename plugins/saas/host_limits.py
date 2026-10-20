@@ -13,7 +13,8 @@ hook. Three limits apply, and the shortest one wins:
 
 The plugin returns its own block message shortly before the binding limit so
 Hermes never has to time the hook or tool out. Both Hermes resolvers are private
-APIs; any failure to resolve them means "no limit known" (None).
+APIs; a failure to resolve them falls back to the documented defaults on hosts that
+have the setting, and to "no limit" (None) on older hosts.
 """
 
 from __future__ import annotations
@@ -38,31 +39,54 @@ def _positive(value: object) -> Optional[float]:
     return number if number > 0 else None
 
 
+# Documented Hermes defaults, used when a private resolver is missing or raises on a host
+# that has the setting (plan 04 4.1). The shorter budget costs availability, never safety.
+DEFAULT_HOOK_SECONDS = 30.0
+DEFAULT_TOOL_SECONDS = 420.0
+
+
+def _cap_key_present() -> Optional[bool]:
+    """Whether this host knows ``plugins.hook_callback_timeout`` (Hermes >= 0.20.6).
+
+    A capability probe, not ``__version__`` (0.22.x reports "0.0.0" without an install
+    stamp). None = unreadable; callers treat that like True (shorter budget).
+    """
+    try:
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        return "hook_callback_timeout" in (DEFAULT_CONFIG.get("plugins") or {})
+    except Exception:
+        return None
+
+
 def hook_timeout_seconds() -> Optional[float]:
-    """Hermes ``pre_tool_call`` budget in seconds; None when unbounded or unknown."""
+    """Hermes ``pre_tool_call`` budget in seconds; None when unbounded.
+
+    A missing or raising resolver means 30 s unless the host has no such setting (older
+    hosts have no hook cap). ``0`` from the resolver is "unbounded".
+    """
     try:
-        from hermes_cli.plugins import _resolve_hook_callback_timeout
+        from hermes_cli.plugins import _resolve_hook_callback_timeout as resolver
+        if not callable(resolver):
+            raise AttributeError("resolver missing")
+        return _positive(resolver())
     except Exception:
-        return None
-    try:
-        return _positive(_resolve_hook_callback_timeout())
-    except Exception:
-        return None
+        return None if _cap_key_present() is False else DEFAULT_HOOK_SECONDS
 
 
 def tool_deadline_seconds() -> Optional[float]:
-    """Shortest Hermes tool deadline (sequential or concurrent); None when unbounded or unknown.
+    """Shortest Hermes tool deadline (sequential or concurrent); None when unbounded.
 
     The hook cannot tell which executor runs the call, so it assumes the stricter one.
+    If no resolver yields a value on a host that has the setting, assume 420 s.
     """
     try:
         from agent import tool_executor
     except Exception:
-        return None
+        tool_executor = None
     limits: List[float] = []
     for resolver_name in ("_resolve_sequential_tool_timeout", "_resolve_concurrent_tool_timeout"):
         resolver = getattr(tool_executor, resolver_name, None)
-        if resolver is None:
+        if not callable(resolver):
             continue
         try:
             value = _positive(resolver())
@@ -70,7 +94,9 @@ def tool_deadline_seconds() -> Optional[float]:
             continue
         if value is not None:
             limits.append(value)
-    return min(limits) if limits else None
+    if limits:
+        return min(limits)
+    return None if _cap_key_present() is False else DEFAULT_TOOL_SECONDS
 
 
 @dataclass(frozen=True)
