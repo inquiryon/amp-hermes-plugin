@@ -83,3 +83,47 @@ class ActionIdTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AlwaysSendActionIdTests(unittest.TestCase):
+    """R1 H3: a fresh uuid4 per governed call, sent even with correlation off."""
+
+    def test_correlation_off_still_sends_fresh_uuid(self) -> None:
+        plugin = make_plugin()
+        plugin._client.request_hitl = Mock(return_value=pending("wi-1"))
+        plugin._client.get_hitl_decision = Mock(return_value=complete("approve", "wi-1"))
+        for _ in range(2):
+            self.assertIsNone(_governed(plugin, tool_call_id="call_abc"))
+        sent = [c.kwargs["action_id"] for c in plugin._client.request_hitl.call_args_list]
+        self.assertEqual(len(set(sent)), 2)
+        for value in sent:
+            self.assertRegex(value, r"^[0-9a-f]{32}$")
+            self.assertNotEqual(value, "call_abc")
+        for call in plugin._client.get_hitl_decision.call_args_list:
+            self.assertNotIn("action_id", call.kwargs)
+
+    def test_correlation_on_uses_uuid_not_tool_call_id(self) -> None:
+        plugin = make_plugin(action_id_correlation=True)
+        plugin._client.request_hitl = Mock(return_value={"status": "no-hitl"})
+        for _ in range(2):
+            _governed(plugin, tool_call_id="x")
+        sent = [c.kwargs["action_id"] for c in plugin._client.request_hitl.call_args_list]
+        self.assertEqual(len(set(sent)), 2)
+        self.assertNotIn("x", sent)
+
+    def test_init_capability_turns_correlation_on(self) -> None:
+        plugin = make_plugin()
+        plugin._client.action_id_correlation_ready = True
+        plugin._client.request_hitl = Mock(return_value=pending("wi-1"))
+        plugin._client.get_hitl_decision = Mock(return_value=complete("approve", "wi-1"))
+        sent = []
+        plugin._client.request_hitl.side_effect = lambda *a, **k: (sent.append(k["action_id"]), pending("wi-1", action_id=k["action_id"]))[1]
+        plugin._client.get_hitl_decision.side_effect = lambda *a, **k: complete("approve", "wi-1", action_id=k.get("action_id"))
+        self.assertIsNone(_governed(plugin, tool_call_id="call_abc"))
+        self.assertEqual(plugin._client.get_hitl_decision.call_args.kwargs["action_id"], sent[0])
+
+    def test_client_reads_capability_from_init_response(self) -> None:
+        client = AmpClient(AmpConfig("u", "k", "o", "a", "n", 10, 3, True, True, True, "observe", False, True))
+        with patch.object(client, "_request", return_value={"instance_id": "i1", "capabilities": {"action_id_correlation": True}}):
+            client.init_instance("s", "m", "p")
+        self.assertIs(client.action_id_correlation_ready, True)
